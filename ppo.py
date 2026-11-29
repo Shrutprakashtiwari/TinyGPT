@@ -4,6 +4,40 @@ from model import GPT
 import torch.nn.functional as F
 from preprocess import choosen_ids, rejected_ids,preprocess,collate_fn,train_loader,test_loader,train_data,test_data,tokenizer
 device=torch.device("cpu")
+from download_dpodataset import dataset
+
+block_size = 128
+eos_id = tokenizer.eot_token
+
+def prepare_prompt(prompt):
+
+    prompt = f"### User:\n{prompt}\n\n### Assistant:\n"
+
+    tokens = tokenizer.encode(prompt)
+
+    tokens = tokens[-block_size:]
+
+    input_ids = torch.tensor(
+        [tokens],
+        dtype=torch.long,
+        device=device
+    )
+
+    return input_ids
+def get_log_probs(model, input_ids):
+
+    logits, _, _ = model(input_ids)
+    logits = logits[:, :-1, :]
+    targets = input_ids[:, 1:]
+
+    log_probs = F.log_softmax(logits, dim=-1)
+
+    token_log_probs = log_probs.gather(
+        dim=-1,
+        index=targets.unsqueeze(-1)
+    ).squeeze(-1)
+
+    return token_log_probs
 policy_model=GPT().to(device)
 policy_model.load_state_dict(
     torch.load("gpt_sft.pth", map_location=device, weights_only=True)
@@ -57,7 +91,7 @@ for epoch in range(10):
         rejected_ids=batch["rejected_ids"].to(device)
 
         optimizer.zero_grad()
-        reward_choosen=reward_model(choosen_ids, attention_mask=batch["chosen_attention"].to(device))
+        reward_choosen=reward_model(chosen_ids, attention_mask=batch["chosen_attention"].to(device))
         reward_rejected=reward_model(rejected_ids, attention_mask=batch["rejected_attention"].to(device))
         loss=reward_loss(reward_choosen, reward_rejected)
         loss.backward()
@@ -102,3 +136,27 @@ torch.save(
     reward_model.state_dict(),
     "reward_model.pth"
 )
+policy_model.eval()
+
+sample = dataset["train_prefs"][0]
+
+prompt_ids = prepare_prompt(sample["prompt"])
+
+generated_ids = policy_model.generate(
+    prompt_ids,
+    max_new_tokens=64,
+    temperature=0.8,
+    eos_token_id=eos_id,
+    do_sample=True
+)
+prompt_length = prompt_ids.size(1)
+
+response_ids = generated_ids[:, prompt_length:]
+policy_model.eval()
+
+with torch.no_grad():
+
+    old_log_probs = get_log_probs(
+        policy_model,
+        generated_ids
+    )
