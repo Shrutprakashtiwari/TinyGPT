@@ -242,7 +242,7 @@ class GPT(nn.Module):
         self.logits.weight = self.embed.weight
         self.block_size = block_size
 
-    def forward(self, x,k_cache=None,v_cache=None, attention_mask=None):
+    def forward(self, x,k_cache=None,v_cache=None, attention_mask=None, return_hidden=False):
 
         new_k_cache=[]
         new_v_cache=[]
@@ -259,8 +259,12 @@ class GPT(nn.Module):
             new_k_cache.append(k)
             new_v_cache.append(v)
         x = self.ln3(x)
+        hidden_states = x
+
         # x = self.logits(x)
         logits=self.logits(x)
+        if return_hidden:
+            return logits, new_k_cache, new_v_cache, hidden_states
 
         return logits, new_k_cache, new_v_cache
     def generate(
@@ -299,7 +303,7 @@ class GPT(nn.Module):
 
             logits = logits[:, -1, :]
 
-            # Repetition penalty
+           
             if repetition_penalty != 1.0:
                 for b in range(idx.shape[0]):
                     previous_tokens = idx[b].unique()
@@ -311,21 +315,21 @@ class GPT(nn.Module):
                         previous_logits / repetition_penalty
                     )
 
-            # Greedy decoding
+           
             if not do_sample:
                 idx_next = torch.argmax(logits, dim=-1, keepdim=True)
 
             else:
-                # Temperature
+               
                 logits = logits / max(temperature, 1e-5)
 
-                # Top-k filtering
+               
                 if top_k is not None:
                     k = min(top_k, logits.size(-1))
                     threshold = torch.topk(logits, k, dim=-1).values[:, -1, None]
                     logits = logits.masked_fill(logits < threshold, float('-inf'))
 
-                # Top-p filtering
+                
                 if top_p is not None and top_p < 1.0:
                     sorted_logits, sorted_indices = torch.sort(
                         logits, descending=True, dim=-1
@@ -433,7 +437,6 @@ if __name__ == "__main__":
     # ):
 
         logits,_,_ = model(x)
-        #i used separate training loops for model, sft and dpo
             # print("logits:", logits.min().item(), logits.max().item(), logits.mean().item())
 
         loss = F.cross_entropy(
