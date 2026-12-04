@@ -1,77 +1,150 @@
+
 import torch
-state_dict=torch.load(
+from model import GPT, vocab_size, embed_size, num_heads
+
+block_size = 64
+batch_size = 32
+num_layers = 4
+
+device = torch.device("cpu")
+
+model = GPT(
+    vocab_size,
+    embed_size,
+    num_heads,
+    block_size,
+    num_layers
+).to(device)
+
+state_dict = torch.load(
     "gpt_best.pth",
-    map_location="cpu",
+    map_location=device,
     weights_only=True
 )
 
-weight=state_dict["trans.0.ma.heads.0.qkv.weight"]
-def quantize_int8(weight):
-    scale=weight.abs().max()/127
-    quantized_weight=torch.round(weight/scale).clamp(-127,127).to(torch.int8)
-    return quantized_weight,scale
+model.load_state_dict(state_dict)
+model.eval()
 
-q_weight, scale = quantize_int8(weight)
+target_layer = model.transformer[0].ma.heads[0].qkv
+weight = target_layer.weight.detach()
 
-reconstructed = q_weight.float() * scale
 
-# print("Original dtype:", weight.dtype)
-# print("Quantized dtype:", q_weight.dtype)
-# print("Original size:", weight.numel() * weight.element_size())
-# print("Quantized size:", q_weight.numel() * q_weight.element_size())
-# print("Scale:", scale.item())
-# print("Mean absolute error:", (weight - reconstructed).abs().mean().item())
-# print([k for k in state_dict.keys() if "qkv.weight" in k])
+def quantize_per_channel(weight):
+    scales = weight.abs().amax(dim=1, keepdim=True) / 127
+    scales = torch.clamp(scales, min=1e-12)
+    quantized = torch.round(weight / scales)
+    quantized = quantized.clamp(-127, 127).to(torch.int8)
+    return quantized, scales
 
-x = torch.randn(1, 128)
 
-q_x, scale_x = quantize_int8(x)
+q_weight, scale_w = quantize_per_channel(weight)
 
-print("Activation dtype:", q_x.dtype)
-print("Activation shape:", q_x.shape)
-print("Activation scale:", scale_x.item())
-accumulator=torch.matmul(
-    q_x.to(torch.int32),
+activations = []
+
+
+def activation_hook(module, inputs, output):
+    x = inputs[0]
+    activations.append(x.detach().abs().reshape(-1).cpu())
+
+
+handle = target_layer.register_forward_hook(activation_hook)
+
+
+def get_calibration_data(data):
+    ix = torch.randint(
+        0,
+        len(data) - block_size - 1,
+        (batch_size,)
+    )
+    x = torch.stack([data[i:i + block_size] for i in ix])
+    return x.long()
+
+
+with torch.no_grad():
+    for _ in range(100):
+        x = get_calibration_data(calibration_data).to(device)
+        model(x)
+
+handle.remove()
+
+all_activations = torch.cat(activations)
+
+scale_x = all_activations.max() / 127
+scale_x = torch.clamp(scale_x, min=1e-12)
+
+captured = []
+
+
+def capture_hook(module, inputs, output):
+    captured.append(inputs[0].detach())
+
+
+handle = target_layer.register_forward_hook(capture_hook)
+
+with torch.no_grad():
+    model(x)
+
+handle.remove()
+
+calibration_x = captured[0]
+
+
+def quantize_int8(tensor, scale):
+    quantized = torch.round(tensor / scale)
+    quantized = quantized.clamp(-127, 127).to(torch.int8)
+    return quantized
+
+
+q_calibration_x = quantize_int8(calibration_x, scale_x)
+
+calibration_accumulator = torch.matmul(
+    q_calibration_x.to(torch.int32),
     q_weight.to(torch.int32).T
-
 )
-# output = accumulator.float() * scale_x * scale
-calibration_x=torch.randn(128,128)
-q_calibration_x, scale_calibration_x = quantize_int8(calibration_x)
-calibration_acc=torch.matmul(q_calibration_x,q_weight)
-calibration_output=calibration_acc.float()*scale_calibration_x*scale
-output_s=calibration_output.abs().max()/127
 
-def requantize_int8(accumulator, scale_x, scale_w, output_scale):
-    multiplier = (scale_x * scale_w) / output_scale
+calibration_output = (
+    calibration_accumulator.float()
+    * scale_x
+    * scale_w.T
+)
 
-    shift = 30
-    multiplier_int = round(multiplier * (1 << shift))
+output_scale = calibration_output.abs().max() / 127
+output_scale = torch.clamp(output_scale, min=1e-12)
+
+multiplier = (
+    (scale_x * scale_w) / output_scale
+).squeeze(1)
+
+shift = 30
+
+multiplier_int = torch.round(
+    multiplier * (1 << shift)
+).to(torch.int64)
+
+
+def quantized_linear(q_input):
+    accumulator = torch.matmul(
+        q_input.to(torch.int32),
+        q_weight.to(torch.int32).T
+    )
 
     result = accumulator.to(torch.int64) * multiplier_int
 
-    result = (result + (1 << (shift - 1))) >> shift
+    result = (
+        result + (1 << (shift - 1))
+    ) >> shift
 
     return result.clamp(-127, 127).to(torch.int8)
 
-original_output= x@weight.T
-output_scale=original_output.abs().max()/127
-q_output=torch.round(accumulator.float()*scale_x*scale/output_scale).clamp(-127,127).to(torch.int8)
-reconstructed_output=q_output.float()*output_scale
 
-q_output = requantize_int8(
-    accumulator,
-    scale_x,
-    scale,
-    output_scale
-)
+q_x = quantize_int8(calibration_x, scale_x)
+q_output = quantized_linear(q_x)
 
-print("Accumulator:", accumulator.dtype)
-print("Final output:", q_output.dtype)
+print("Weight dtype:", q_weight.dtype)
+print("Input dtype:", q_x.dtype)
+print("Accumulator dtype:", calibration_accumulator.dtype)
+print("Output dtype:", q_output.dtype)
 print("Output shape:", q_output.shape)
-print("Output:", q_output)
-
-# print("Accumulator:", accumulator.dtype)
-# print("Final output:", q_output.dtype)
-# print("Output shape:", q_output.shape)
-# print("Output error:", (original_output - reconstructed_output).abs().mean().item())
+print("Weight scales:", scale_w.shape)
+print("Multiplier shape:", multiplier_int.shape)
+print("Output scale:", output_scale.item())
