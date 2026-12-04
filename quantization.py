@@ -262,3 +262,4 @@ print("INT8:", int8_speed, "ms")
 print("Speed ratio:", fp32_speed / int8_speed)
 
 print("\nSaved: gpt_int8.pth")
+print("Quantization achieved")
